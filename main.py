@@ -109,6 +109,7 @@ __all__ = [
     "LiveGuardError",
     "DailyCallCapError",
     "DailyCallTracker",
+    "ModelCircuitBreaker",
     "classify_submit_failure",
     "DryRunLLM",
     "parse_probability_response",
@@ -149,9 +150,13 @@ DEFAULT_STATE_PATH = ss.DEFAULT_STATE_PATH
 # https://openrouter.ai/api/v1/models): the previous placeholders
 # (gpt-oss-120b:free, llama-3.3-70b-instruct:free, qwen3-235b-a22b:free) are no
 # longer offered as ':free' variants.
+# 2026-12-24 (P-1): nvidia/nemotron-3-ultra-550b-a55b:free answers HTTP 404
+# ("Function ... not found for account"), so slot 1 is now
+# nvidia/nemotron-3.5-super-vl:free (probed live 2026-12-24: HTTP 200, content
+# in 18.9 s / 657 tokens at max_tokens=1024).
 DEFAULT_FORECASTER_MODELS: tuple[str, ...] = (
     "z-ai/glm-5.3:free",
-    "nvidia/nemotron-3-ultra-550b-a55b:free",
+    "nvidia/nemotron-3.5-super-vl:free",
     "google/gemma-4-31b-it:free",
 )
 
@@ -185,7 +190,11 @@ RESEARCH_BRIEF_MAX_CHARS = 2000
 # F7: reasoning-capable ':free' models can spend tokens on hidden reasoning
 # before the visible answer; 900 was too low (empty content -> parse failure).
 DEFAULT_TEMPERATURE = 0.3
-DEFAULT_MAX_TOKENS = 2048
+# 2026-12-24 (P-2): raised 2048 -> 4096. Reasoning ':free' models spend the
+# hidden-reasoning tokens out of max_tokens (flint-v1.1 used 2048 reasoning
+# tokens and returned no content at max_tokens=2048); 4096 leaves room for
+# reasoning plus the visible answer.
+DEFAULT_MAX_TOKENS = 4096
 # F6: how many fallback models to try per failed model slot.
 DEFAULT_MAX_FALLBACKS = 2
 # F8: hard cap on OpenRouter calls per UTC day (50/day ':free' limit -> 40
@@ -321,6 +330,53 @@ class DailyCallTracker:
                 f"daily OpenRouter call cap reached ({used}/{self.cap}); stopping further calls"
             )
         return self.state_store.record_openrouter_call(n)
+
+
+class ModelCircuitBreaker:
+    """Run-level circuit breaker for hard OpenRouter model failures (F9).
+
+    A ':free' model that fails hard once - HTTP 400/404 (the model is unusable
+    on OpenRouter right now) or HTTP 429 after the client's retries (the shared
+    upstream pool is rate limiting) - is opened for the rest of the run, so
+    later slots and later questions do not spend daily calls on the same
+    failing model. Non-hard failures (parse errors, empty content, timeouts)
+    leave the model closed.
+    """
+
+    HARD_STATUSES = frozenset({400, 404, 429})
+
+    def __init__(self) -> None:
+        self.opened: dict[str, str] = {}
+
+    def is_open(self, model: str) -> bool:
+        return model in self.opened
+
+    def record_failure(self, model: str, exc: BaseException) -> bool:
+        """Open the circuit for ``model`` if ``exc`` is a hard failure."""
+        reason = _hard_failure_reason(exc)
+        if reason is None:
+            return False
+        self.opened.setdefault(str(model), reason)
+        return True
+
+    def available(self, candidates: Sequence[str]) -> list[str]:
+        return [m for m in candidates if m not in self.opened]
+
+    def snapshot(self) -> dict[str, str]:
+        return dict(self.opened)
+
+
+def _hard_failure_reason(exc: BaseException) -> str | None:
+    """HTTP status reason for a hard model failure, else ``None``."""
+    if isinstance(exc, ad.AdapterHTTPError):
+        status = exc.status
+    elif isinstance(exc, ad.RetryExhaustedError):
+        status = exc.last_status
+    else:
+        return None
+    if status in ModelCircuitBreaker.HARD_STATUSES:
+        return f"HTTP {status}"
+    return None
 
 
 def _model_candidates(
@@ -1260,6 +1316,7 @@ def process_question(
     fallback_models: Sequence[str] = FALLBACK_FORECASTER_MODELS,
     max_fallbacks: int = DEFAULT_MAX_FALLBACKS,
     call_tracker: "DailyCallTracker | None" = None,
+    breaker: "ModelCircuitBreaker | None" = None,
     cal_750: "cal750.Calibration750Config | None" = None,
     binary_method: str = DEFAULT_BINARY_AGGREGATE,
     numeric_method: str = DEFAULT_NUMERIC_AGGREGATE,
@@ -1309,6 +1366,7 @@ def process_question(
             fallback_models=fallback_models,
             max_fallbacks=max_fallbacks,
             call_tracker=call_tracker,
+            breaker=breaker,
             cal_750=cal_750,
             binary_method=binary_method,
             numeric_method=numeric_method,
@@ -1345,10 +1403,13 @@ def _fill_question_record(
     fallback_models: Sequence[str] = FALLBACK_FORECASTER_MODELS,
     max_fallbacks: int = DEFAULT_MAX_FALLBACKS,
     call_tracker: "DailyCallTracker | None" = None,
+    breaker: "ModelCircuitBreaker | None" = None,
     cal_750: "cal750.Calibration750Config | None" = None,
     binary_method: str = DEFAULT_BINARY_AGGREGATE,
     numeric_method: str = DEFAULT_NUMERIC_AGGREGATE,
 ) -> None:
+    if breaker is None:
+        breaker = ModelCircuitBreaker()
     ok_q, q_reasons = ad.validate_question_payload(question, require_open=True)
     if not ok_q:
         record["skipped"] = True
@@ -1415,8 +1476,8 @@ def _fill_question_record(
     p0_reason = ""
     if qtype == "binary":
         base_primary = model_roster[0]
-        base_candidates = _model_candidates(
-            base_primary, model_roster, fallback_models, max_fallbacks
+        base_candidates = breaker.available(
+            _model_candidates(base_primary, model_roster, fallback_models, max_fallbacks)
         )
         br_entry: dict[str, Any] = {
             "model": base_primary,
@@ -1455,6 +1516,8 @@ def _fill_question_record(
                 last_br_error = str(exc)
                 br_attempt["error"] = last_br_error
                 br_entry["attempts"].append(br_attempt)
+                if isinstance(exc, ad.AdapterError):
+                    breaker.record_failure(candidate, exc)
                 continue
             p0 = parsed_br["p0"]
             p0_reason = parsed_br.get("reference_class") or ""
@@ -1477,11 +1540,15 @@ def _fill_question_record(
     # roster in order (up to max_fallbacks) when the primary call fails or its
     # answer cannot be parsed (404/429/timeout/empty content).
     n_models = max(1, min(int(plan.n_models), len(model_roster)))
+    min_required = max(1, (n_models + 1) // 2)
     parsed_forecasts: list[Any] = []
     for idx in range(n_models):
+        remaining_slots = n_models - idx - 1
         primary_model = model_roster[idx]
-        candidates = _model_candidates(
-            primary_model, model_roster, fallback_models, max_fallbacks
+        # F9 circuit breaker: models that failed hard earlier in this run are
+        # skipped so no daily calls are spent on them again.
+        candidates = breaker.available(
+            _model_candidates(primary_model, model_roster, fallback_models, max_fallbacks)
         )
         m_entry: dict[str, Any] = {
             "name": primary_model,
@@ -1531,12 +1598,14 @@ def _fill_question_record(
                 last_model_error = str(exc)
                 model_attempt["error"] = last_model_error
                 m_entry["attempts"].append(model_attempt)
+                if isinstance(exc, ad.AdapterError):
+                    breaker.record_failure(candidate, exc)
                 continue
             m_entry["name"] = candidate
             m_entry["raw_excerpt"] = str(content)[:RAW_EXCERPT_CHARS]
             m_entry["usd"] = float(resp.get("usd", 0.0))
             m_entry["finish_reason"] = model_attempt["finish_reason"]
-            m_entry["fallback_used"] = attempt_idx > 0
+            m_entry["fallback_used"] = candidate != primary_model
             m_entry["ok"] = True
             m_entry["forecast"] = forecast
             m_entry["error"] = None
@@ -1547,8 +1616,11 @@ def _fill_question_record(
         else:
             m_entry["error"] = last_model_error or "model call failed"
         record["models"].append(m_entry)
+        # F9 fail-fast: once the remaining slots can no longer reach the
+        # minimum number of valid forecasts, stop spending calls on this question.
+        if len(parsed_forecasts) + remaining_slots < min_required:
+            break
 
-    min_required = max(1, (n_models + 1) // 2)
     if len(parsed_forecasts) < min_required:
         record["skipped"] = True
         record["error"] = (
@@ -1805,6 +1877,7 @@ def run_pipeline(
     ).hexdigest()[:12]
 
     records: list[dict[str, Any]] = []
+    circuit_breaker = ModelCircuitBreaker()
     for question in questions:
         record = process_question(
             question,
@@ -1821,6 +1894,7 @@ def run_pipeline(
             fallback_models=FALLBACK_FORECASTER_MODELS,
             max_fallbacks=DEFAULT_MAX_FALLBACKS,
             call_tracker=call_tracker,
+            breaker=circuit_breaker,
             cal_750=cal_750,
             binary_method=binary_method,
             numeric_method=numeric_method,

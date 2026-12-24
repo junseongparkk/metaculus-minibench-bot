@@ -77,6 +77,7 @@ __all__ = [
     "log_scale_grid",
     "DEFAULT_TIMEOUT_S",
     "RETRY_STATUSES",
+    "OPENROUTER_HTTP_MAX_ATTEMPTS",
     "AdapterError",
     "AdapterConfigError",
     "AdapterTransportError",
@@ -125,6 +126,10 @@ SUPPORTED_QUESTION_TYPES = ("binary", "multiple_choice", "numeric", "discrete")
 
 DEFAULT_TIMEOUT_S = 30.0
 RETRY_STATUSES = frozenset({408, 425, 429, 500, 502, 503, 504})
+# P-3 (2026-12-24): an OpenRouter ':free' call retries HTTP 429 at most once
+# (2 attempts total, down from 3). HTTP 400/404 are not in RETRY_STATUSES and
+# are never retried (0 retries). Both feed the run-level circuit breaker.
+OPENROUTER_HTTP_MAX_ATTEMPTS = 2
 USER_AGENT = "futureeval-2027-bot-scaffold/1.0"
 
 _METACULUS_ALLOWED_HOSTS = frozenset({"www.metaculus.com", "metaculus.com"})
@@ -513,6 +518,7 @@ class HttpClient:
         form_body: Mapping[str, Any] | None = None,
         timeout_s: float | None = None,
         retry: bool = True,
+        max_attempts: int | None = None,
     ) -> HttpResponse | DryRunResponse:
         """Send a request (or record it when ``dry_run=True``).
 
@@ -541,6 +547,10 @@ class HttpClient:
             return DryRunResponse(prepared=prepared)
 
         attempts = self.max_attempts if retry else 1
+        if retry and max_attempts is not None:
+            if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts < 1:
+                raise ValueError(f"max_attempts must be a positive integer, got {max_attempts!r}")
+            attempts = int(max_attempts)
         last_status: int | None = None
         last_error: str | None = None
         last_body = ""
@@ -1777,6 +1787,7 @@ class OpenRouterAdapter(_BaseAdapter):
             headers=self._headers(content_type=True),
             json_body=body,
             timeout_s=timeout_s if timeout_s is not None else self.client.timeout_s,
+            max_attempts=OPENROUTER_HTTP_MAX_ATTEMPTS,
         )
         if _is_dry(resp):
             return {

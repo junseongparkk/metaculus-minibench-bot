@@ -1620,7 +1620,9 @@ class TestQuestionIsolation(_TempDirCase):
         self.assertTrue(record["skipped"])
         self.assertIn("insufficient valid model forecasts", record["error"])
         self.assertIsNone(record["payload"])
-        self.assertEqual(len(record["models"]), 3)
+        # F9 fail-fast: after two failed slots of three, 0 valid + 1 remaining
+        # slot cannot reach min_required=2, so the third slot is never called.
+        self.assertEqual(len(record["models"]), 2)
         self.assertTrue(all(not m["ok"] and m["error"] for m in record["models"]))
         self.assertIs(record["submitted"], False)
 
@@ -2711,9 +2713,12 @@ class TestFallbackModelsAndTokenBudget(_TempDirCase):
         self.assertTrue(m["fallback_used"])
         self.assertEqual(m["primary_model"], mm.DEFAULT_FORECASTER_MODELS[0])
         self.assertEqual(m["name"], mm.FALLBACK_FORECASTER_MODELS[0])
-        self.assertEqual(m["attempts"][0]["model"], mm.DEFAULT_FORECASTER_MODELS[0])
-        self.assertIn("429", m["attempts"][0]["error"])
-        self.assertTrue(m["attempts"][1]["ok"])
+        # F9: the primary model opened the run-level circuit breaker in the
+        # base-rate step, so this slot goes straight to the fallback.
+        self.assertEqual(len(m["attempts"]), 1)
+        self.assertEqual(m["attempts"][0]["model"], mm.FALLBACK_FORECASTER_MODELS[0])
+        self.assertTrue(m["attempts"][0]["ok"])
+        self.assertEqual(openrouter.called_models.count(mm.DEFAULT_FORECASTER_MODELS[0]), 1)
         self.assertEqual(record["aggregate"]["n"], 1)
         self.assertEqual(openrouter.called_models.count(mm.FALLBACK_FORECASTER_MODELS[0]), 2)
 
@@ -2726,8 +2731,13 @@ class TestFallbackModelsAndTokenBudget(_TempDirCase):
         self.assertFalse(record["skipped"])
         m = record["models"][0]
         self.assertEqual(m["name"], mm.FALLBACK_FORECASTER_MODELS[1])
-        self.assertEqual(len(m["attempts"]), 3)
+        # F9: both earlier models opened the circuit breaker (base-rate step),
+        # so the slot tries only the remaining fallback.
+        self.assertEqual(len(m["attempts"]), 1)
+        self.assertEqual(m["attempts"][0]["model"], mm.FALLBACK_FORECASTER_MODELS[1])
         self.assertTrue(m["fallback_used"])
+        self.assertEqual(openrouter.called_models.count(mm.DEFAULT_FORECASTER_MODELS[0]), 1)
+        self.assertEqual(openrouter.called_models.count(mm.FALLBACK_FORECASTER_MODELS[0]), 1)
 
     def test_f6_all_fallbacks_fail_skips_question(self):
         gate = bg.BudgetGate(limit_remaining_usd=None)
@@ -2779,6 +2789,81 @@ class TestFallbackModelsAndTokenBudget(_TempDirCase):
         self.assertIn("submit_status", rec)
         self.assertIn("submit_uncertain", rec)
         self.assertIn("attempts", rec["models"][0])
+
+
+class TestCircuitBreakerAndFailFast(unittest.TestCase):
+    """F9 (2026-12-24): run-level circuit breaker and early question abort."""
+
+    def test_f9_hard_failure_classification(self):
+        cb = mm.ModelCircuitBreaker()
+        self.assertTrue(cb.record_failure("a/b:free", ad.AdapterHTTPError("x", status=404)))
+        self.assertEqual(cb.snapshot()["a/b:free"], "HTTP 404")
+        self.assertTrue(cb.record_failure("c/d:free", ad.AdapterHTTPError("x", status=400)))
+        self.assertTrue(
+            cb.record_failure("e/f:free", ad.RetryExhaustedError("x", attempts=2, last_status=429))
+        )
+        self.assertTrue(cb.is_open("e/f:free"))
+        # non-hard failures leave the circuit closed
+        self.assertFalse(cb.record_failure("g/h:free", ad.AdapterResponseError("content is missing")))
+        self.assertFalse(
+            cb.record_failure("i/j:free", ad.RetryExhaustedError("x", attempts=2, last_status=503))
+        )
+        self.assertFalse(cb.record_failure("k/l:free", mm.ResponseParseError("bad answer")))
+        self.assertFalse(cb.is_open("g/h:free"))
+        self.assertEqual(
+            cb.available(["a/b:free", "c/d:free", "e/f:free", "z/z:free"]), ["z/z:free"]
+        )
+
+    def test_f9_breaker_skips_opened_model_in_later_questions(self):
+        gate = bg.BudgetGate(limit_remaining_usd=None)  # tier C: 1 forecaster
+        openrouter = FailingModelOpenRouter(
+            {mm.DEFAULT_FORECASTER_MODELS[0]}, dry_run=True, free_only=True, gate=gate
+        )
+        breaker = mm.ModelCircuitBreaker()
+        qs = fixture_questions_by_id()
+        for qid in (47101, 47102):
+            record = mm.process_question(
+                qs[qid],
+                run_id="cb",
+                dry_run=True,
+                as_of="2026-12-28",
+                research_hint="brief",
+                gate=gate,
+                metaculus=ad.MetaculusAdapter(dry_run=True),
+                openrouter=openrouter,
+                asknews=ad.AskNewsAdapter(dry_run=True, gate=gate),
+                dry_llm=mm.DryRunLLM(),
+                breaker=breaker,
+            )
+            self.assertFalse(record["skipped"])
+            self.assertTrue(record["base_rate"]["ok"])
+        self.assertTrue(breaker.is_open(mm.DEFAULT_FORECASTER_MODELS[0]))
+        # the HTTP 429 model was tried once (first base rate) and never again
+        self.assertEqual(openrouter.called_models.count(mm.DEFAULT_FORECASTER_MODELS[0]), 1)
+
+    def test_f9_early_abort_after_two_failed_slots_of_three(self):
+        gate, metaculus, openrouter, asknews = direct_adapters(25.0)  # tier B: 3 forecasters
+        question = fixture_questions_by_id()[47103]  # multiple choice: no base rate
+        record = mm.process_question(
+            question,
+            run_id="ff",
+            dry_run=True,
+            as_of="2026-12-28",
+            research_hint="brief",
+            gate=gate,
+            metaculus=metaculus,
+            openrouter=openrouter,
+            asknews=asknews,
+            dry_llm=NoForecastLLM(bad_kind="prediction"),
+        )
+        self.assertTrue(record["skipped"])
+        self.assertEqual(len(record["models"]), 2)  # third slot never called
+        self.assertTrue(all(not m["ok"] for m in record["models"]))
+
+    def test_f9_roster_replaces_dead_404_model_and_tokens_raised(self):
+        self.assertIn("nvidia/nemotron-3.5-super-vl:free", mm.DEFAULT_FORECASTER_MODELS)
+        self.assertNotIn("nvidia/nemotron-3-ultra-550b-a55b:free", mm.DEFAULT_FORECASTER_MODELS)
+        self.assertEqual(mm.DEFAULT_MAX_TOKENS, 4096)
 
 
 class TestWorkflowYamlDraft(unittest.TestCase):

@@ -1592,6 +1592,41 @@ class TestOpenRouterAdapter(unittest.TestCase):
         with self.assertRaises(ad.AdapterResponseError):
             live2.fetch_key_limit()
 
+    # -- P-3 (2026-12-24): HTTP retry budget for ':free' chat completions -------
+    def test_p3_openrouter_429_retries_only_once_then_exhausts(self):
+        transport = MockTransport(
+            [text_response(429, "slow down"), text_response(429, "slow down"), text_response(429, "slow down")]
+        )
+        adapter = ad.OpenRouterAdapter(
+            api_key="sk-or-test", client=live_client(transport), dry_run=False
+        )
+        with self.assertRaises(ad.RetryExhaustedError) as ctx:
+            adapter.chat_completion("a/b:free", [{"role": "user", "content": "x"}])
+        self.assertEqual(ad.OPENROUTER_HTTP_MAX_ATTEMPTS, 2)
+        self.assertEqual(ctx.exception.attempts, 2)
+        self.assertEqual(ctx.exception.last_status, 429)
+        self.assertEqual(len(transport.requests), 2)
+
+    def test_p3_openrouter_404_is_not_retried(self):
+        transport = MockTransport([text_response(404, '{"error":"not found"}')])
+        adapter = ad.OpenRouterAdapter(
+            api_key="sk-or-test", client=live_client(transport), dry_run=False
+        )
+        with self.assertRaises(ad.AdapterHTTPError) as ctx:
+            adapter.chat_completion("a/b:free", [{"role": "user", "content": "x"}])
+        self.assertEqual(ctx.exception.status, 404)
+        self.assertEqual(len(transport.requests), 1)
+
+    def test_p3_openrouter_400_is_not_retried(self):
+        transport = MockTransport([text_response(400, '{"error":"bad request"}')])
+        adapter = ad.OpenRouterAdapter(
+            api_key="sk-or-test", client=live_client(transport), dry_run=False
+        )
+        with self.assertRaises(ad.AdapterHTTPError) as ctx:
+            adapter.chat_completion("a/b:free", [{"role": "user", "content": "x"}])
+        self.assertEqual(ctx.exception.status, 400)
+        self.assertEqual(len(transport.requests), 1)
+
 
 # ===========================================================================
 # 6. AskNewsAdapter
