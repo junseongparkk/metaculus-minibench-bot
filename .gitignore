@@ -1,0 +1,6 @@
+# Runtime outputs and local caches (never commit these)
+logs/
+__pycache__/
+*.pyc
+.env
+.DS_Store

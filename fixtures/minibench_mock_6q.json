@@ -1,0 +1,182 @@
+{
+  "description": "MiniBench 2027 warm-up mock fixture for OFFLINE dry runs: 6 open questions (2 binary, 2 multiple_choice, 2 numeric) in the Metaculus GET /api/posts/ response shape (count/next/previous/results). 'mock_as_of', 'mock_limit_remaining_usd' and per-post 'mock_research' are dry-run simulation inputs, not Metaculus API fields. All questions, search briefs and numbers are fictional placeholders for the offline pipeline test.",
+  "mock_as_of": "2026-12-28",
+  "mock_limit_remaining_usd": 25.0,
+  "count": 6,
+  "next": null,
+  "previous": null,
+  "results": [
+    {
+      "id": 570101,
+      "title": "Will the S&P 500 close above 7,000 on January 15, 2027?",
+      "slug": "sp500-close-above-7000-2027-01-15",
+      "status": "open",
+      "page_url": "https://www.metaculus.com/questions/570101/",
+      "mock_research": "Mock AskNews brief: strategists quoted this week expect the index to move sideways into the January earnings season, with year-end targets clustered between 6,800 and 7,400 and options markets pricing a modest daily range.",
+      "question": {
+        "id": 47101,
+        "title": "Will the S&P 500 close above 7,000 on January 15, 2027?",
+        "description": "This question resolves on the official closing value of the S&P 500 index (SPX) on January 15, 2027, as published by S&P Dow Jones Indices.",
+        "type": "binary",
+        "status": "open",
+        "options": null,
+        "open_lower_bound": false,
+        "open_upper_bound": false,
+        "scaling": {
+          "range_min": null,
+          "range_max": null,
+          "zero_point": null
+        },
+        "resolution_criteria": "Resolves YES if the official closing value of the S&P 500 index on 2027-01-15 is strictly greater than 7,000.00. Otherwise it resolves NO.",
+        "fine_print": "Uses the official closing print only; intraday highs do not count. If 2027-01-15 is not a trading day, the previous trading day's close is used.",
+        "unit": "",
+        "label": null,
+        "open_time": "2026-12-28T00:05:00Z",
+        "scheduled_close_time": "2026-12-28T03:05:00Z",
+        "scheduled_resolve_time": "2027-01-15T21:00:00Z"
+      }
+    },
+    {
+      "id": 570102,
+      "title": "Will SpaceX launch at least 10 Falcon rockets in January 2027?",
+      "slug": "spacex-10-falcon-launches-january-2027",
+      "status": "open",
+      "page_url": "https://www.metaculus.com/questions/570102/",
+      "mock_research": "Mock AskNews brief: January launch manifests show a dense cadence for Falcon vehicles, although a similar schedule last January slipped after two weather scrubs near the end of the month.",
+      "question": {
+        "id": 47102,
+        "title": "Will SpaceX launch at least 10 Falcon rockets in January 2027?",
+        "description": "This question resolves on the number of SpaceX Falcon launches that lift off in January 2027.",
+        "type": "binary",
+        "status": "open",
+        "options": null,
+        "open_lower_bound": false,
+        "open_upper_bound": false,
+        "scaling": {
+          "range_min": null,
+          "range_max": null,
+          "zero_point": null
+        },
+        "resolution_criteria": "Resolves YES if SpaceX completes at least 10 Falcon launches (any payload, including Falcon Heavy) with liftoff between 2027-01-01 00:00 UTC and 2027-01-31 23:59 UTC. Otherwise it resolves NO.",
+        "fine_print": "Scrubbed attempts count only if the rocket lifts off before the end of January. Falcon Heavy counts as one Falcon launch.",
+        "unit": "",
+        "label": null,
+        "open_time": "2026-12-28T00:10:00Z",
+        "scheduled_close_time": "2026-12-28T03:10:00Z",
+        "scheduled_resolve_time": "2027-02-01T12:00:00Z"
+      }
+    },
+    {
+      "id": 570103,
+      "title": "Which company will have the largest market capitalization at the close on January 8, 2027?",
+      "slug": "largest-market-cap-2027-01-08",
+      "status": "open",
+      "page_url": "https://www.metaculus.com/questions/570103/",
+      "mock_research": "Mock AskNews brief: the top of the market capitalization table has been closely contested through December, with three companies alternating at the top and analysts noting how narrow the spread has been.",
+      "question": {
+        "id": 47103,
+        "title": "Which company will have the largest market capitalization at the close on January 8, 2027?",
+        "description": "Compares the market capitalization of the largest listed companies at the close on 2027-01-08.",
+        "type": "multiple_choice",
+        "status": "open",
+        "options": ["NVIDIA", "Apple", "Microsoft", "Alphabet", "Other"],
+        "open_lower_bound": false,
+        "open_upper_bound": false,
+        "scaling": {},
+        "resolution_criteria": "Resolves to the listed company with the highest market capitalization at the close on 2027-01-08 according to companiesmarketcap.com. If a different company ranks first, it resolves to 'Other'.",
+        "fine_print": "Market capitalization in USD as reported at the close. Ties resolve to the company listed first in the official ranking.",
+        "unit": "",
+        "label": null,
+        "open_time": "2026-12-28T00:00:00Z",
+        "scheduled_close_time": "2026-12-28T03:00:00Z",
+        "scheduled_resolve_time": "2027-01-09T00:00:00Z"
+      }
+    },
+    {
+      "id": 570104,
+      "title": "How many Federal Reserve rate cuts will be announced in the first half of 2027?",
+      "slug": "fed-rate-cuts-first-half-2027",
+      "status": "open",
+      "page_url": "https://www.metaculus.com/questions/570104/",
+      "mock_research": "Mock AskNews brief: futures markets have priced a modest easing path for the first half of 2027, while published economist surveys are split between one and two cuts and a minority sees none.",
+      "question": {
+        "id": 47104,
+        "title": "How many Federal Reserve rate cuts will be announced in the first half of 2027?",
+        "description": "Counts reductions of the federal funds target range announced by the Federal Reserve between 2027-01-01 and 2027-06-30.",
+        "type": "multiple_choice",
+        "status": "open",
+        "options": ["Zero", "One", "Two", "Three or more"],
+        "open_lower_bound": false,
+        "open_upper_bound": false,
+        "scaling": {},
+        "resolution_criteria": "Resolves by counting reductions of the federal funds target range announced in FOMC statements from 2027-01-01 through 2027-06-30 inclusive. A 50 basis point reduction at one meeting counts as one cut. Intermeeting cuts count.",
+        "fine_print": "Based on official FOMC statements only. Holds, hikes and changes to balance-sheet policy do not count.",
+        "unit": "",
+        "label": null,
+        "open_time": "2026-12-28T00:15:00Z",
+        "scheduled_close_time": "2026-12-28T03:15:00Z",
+        "scheduled_resolve_time": "2027-07-05T00:00:00Z"
+      }
+    },
+    {
+      "id": 570105,
+      "title": "What will the closing value of the S&P 500 index be on January 8, 2027?",
+      "slug": "sp500-close-value-2027-01-08",
+      "status": "open",
+      "page_url": "https://www.metaculus.com/questions/570105/",
+      "mock_research": "Mock AskNews brief: trading desks describe the index as range-bound into year-end, with realized volatility near its 2026 average and no scheduled central bank decisions before the resolution date.",
+      "question": {
+        "id": 47105,
+        "title": "What will the closing value of the S&P 500 index be on January 8, 2027?",
+        "description": "The official closing value of the S&P 500 index (SPX) on 2027-01-08.",
+        "type": "numeric",
+        "status": "open",
+        "options": null,
+        "open_lower_bound": true,
+        "open_upper_bound": true,
+        "scaling": {
+          "range_min": 5000.0,
+          "range_max": 9000.0,
+          "zero_point": null
+        },
+        "resolution_criteria": "Resolves to the official closing value of the S&P 500 index on 2027-01-08, rounded to the nearest 0.01 point.",
+        "fine_print": "Uses the official closing print published by S&P Dow Jones Indices.",
+        "unit": "index points",
+        "label": null,
+        "open_time": "2026-12-28T00:20:00Z",
+        "scheduled_close_time": "2026-12-28T03:20:00Z",
+        "scheduled_resolve_time": "2027-01-08T21:00:00Z"
+      }
+    },
+    {
+      "id": 570106,
+      "title": "How many orbital launch attempts will reach orbit worldwide in January 2027?",
+      "slug": "orbital-launches-worldwide-january-2027",
+      "status": "open",
+      "page_url": "https://www.metaculus.com/questions/570106/",
+      "mock_research": "Mock AskNews brief: operators have published a busy January manifest with several new vehicles scheduled for debuts, and the monthly worldwide total has stayed near the low twenties for much of 2026.",
+      "question": {
+        "id": 47106,
+        "title": "How many orbital launch attempts will reach orbit worldwide in January 2027?",
+        "description": "Counts orbital launch attempts worldwide that successfully reach orbit in January 2027.",
+        "type": "numeric",
+        "status": "open",
+        "options": null,
+        "open_lower_bound": false,
+        "open_upper_bound": true,
+        "scaling": {
+          "range_min": 0.0,
+          "range_max": 30.0,
+          "zero_point": null
+        },
+        "resolution_criteria": "Resolves to the number of orbital launch attempts worldwide that reach orbit (payload delivered or orbit achieved) between 2027-01-01 00:00 UTC and 2027-01-31 23:59 UTC, as listed in the monthly space launch report.",
+        "fine_print": "Suborbital flights do not count. Failed launches that lift off without reaching orbit do not count; successful orbital insertions count.",
+        "unit": "launches",
+        "label": null,
+        "open_time": "2026-12-28T00:25:00Z",
+        "scheduled_close_time": "2026-12-28T03:25:00Z",
+        "scheduled_resolve_time": "2027-02-03T00:00:00Z"
+      }
+    }
+  ]
+}
