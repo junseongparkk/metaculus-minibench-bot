@@ -191,7 +191,16 @@ class RetryExhaustedError(AdapterError):
 
 
 class AdapterResponseError(AdapterError):
-    """Raised when a 2xx response body does not match the expected JSON shape."""
+    """Raised when a 2xx response body does not match the expected JSON shape.
+
+    P-8: ``finish_reason`` carries the OpenRouter ``choices[0].finish_reason``
+    when the response had one (e.g. content missing with finish_reason=stop),
+    so callers can record it in the completion log and attempt history.
+    """
+
+    def __init__(self, message: str, *, finish_reason: str | None = None) -> None:
+        super().__init__(message)
+        self.finish_reason = finish_reason
 
 
 class SchemaValidationError(AdapterError):
@@ -1809,9 +1818,31 @@ class OpenRouterAdapter(_BaseAdapter):
         first = choices[0]
         if not isinstance(first, Mapping):
             raise AdapterResponseError(f"POST {url}: choices[0] is not an object")
+        finish_reason = first.get("finish_reason")
         message = first.get("message")
-        if not isinstance(message, Mapping) or not isinstance(message.get("content"), str):
-            raise AdapterResponseError(f"POST {url}: choices[0].message.content is missing or not a string")
+        if not isinstance(message, Mapping):
+            raise AdapterResponseError(
+                f"POST {url}: choices[0].message is missing or not an object "
+                f"(finish_reason={finish_reason!r})",
+                finish_reason=finish_reason,
+            )
+        raw_content = message.get("content")
+        if raw_content is None and finish_reason == "length":
+            # P-8 (2026-12-25): a reasoning-enabled ':free' model can spend all
+            # of max_tokens on hidden reasoning and stop with
+            # finish_reason="length" and message.content=null (observed live on
+            # the Nemotron ':free' models: reasoning_tokens == completion_tokens
+            # == max_tokens). Treat that null as empty text so the caller's
+            # P-5 empty-length hard-failure path classifies it (breaker + one
+            # log line with finish_reason=length) instead of a generic response
+            # shape error that drops finish_reason and never opens the breaker.
+            raw_content = ""
+        if not isinstance(raw_content, str):
+            raise AdapterResponseError(
+                f"POST {url}: choices[0].message.content is missing or not a string "
+                f"(finish_reason={finish_reason!r})",
+                finish_reason=finish_reason,
+            )
 
         usage = payload.get("usage")
         if not isinstance(usage, Mapping):
@@ -1840,8 +1871,8 @@ class OpenRouterAdapter(_BaseAdapter):
             "dry_run": False,
             "status": resp.status,
             "model": payload.get("model", model),
-            "content": message["content"],
-            "finish_reason": first.get("finish_reason"),
+            "content": raw_content,
+            "finish_reason": finish_reason,
             "usage": dict(usage),
             "cost_usd": cost,
             "raw": payload,

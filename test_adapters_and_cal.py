@@ -1563,6 +1563,71 @@ class TestOpenRouterAdapter(unittest.TestCase):
             with self.assertRaises(ad.AdapterResponseError):
                 adapter.chat_completion("a/b:free", [{"role": "user", "content": "x"}])
 
+    # -- P-8 (2026-12-25): reasoning exhaustion returns content=null + length ----
+    @staticmethod
+    def _null_content_length_payload(finish_reason="length", reasoning="hidden reasoning that used the whole budget"):
+        return {
+            "id": "gen-p8",
+            "model": "nvidia/nemotron-3.5-super-vl:free",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": finish_reason,
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "reasoning": reasoning,
+                        "reasoning_details": [{"type": "reasoning.text", "text": reasoning}],
+                    },
+                }
+            ],
+            "usage": {
+                "prompt_tokens": 240,
+                "completion_tokens": 4096,
+                "total_tokens": 4336,
+                "cost": 0.0,
+                "completion_tokens_details": {"reasoning_tokens": 4096},
+            },
+        }
+
+    def test_p8_null_content_with_finish_reason_length_normalizes_to_empty(self):
+        transport = MockTransport([json_response(self._null_content_length_payload())])
+        adapter = ad.OpenRouterAdapter(api_key="sk-or-test", client=live_client(transport), dry_run=False)
+        res = adapter.chat_completion(
+            "nvidia/nemotron-3.5-super-vl:free",
+            [{"role": "user", "content": "x"}],
+            max_tokens=4096,
+            extra_body={"reasoning": {"max_tokens": 1024}},
+        )
+        self.assertFalse(res["dry_run"])
+        self.assertEqual(res["content"], "")
+        self.assertEqual(res["finish_reason"], "length")
+        self.assertEqual(res["cost_usd"], 0.0)
+        self.assertEqual(res["usage"]["completion_tokens_details"]["reasoning_tokens"], 4096)
+        body = transport.requests[0].json_body
+        self.assertEqual(body["max_tokens"], 4096)
+        self.assertEqual(body["reasoning"], {"max_tokens": 1024})
+
+    def test_p8_null_content_with_finish_reason_stop_still_raises_with_reason(self):
+        transport = MockTransport(
+            [json_response(self._null_content_length_payload(finish_reason="stop"))]
+        )
+        adapter = ad.OpenRouterAdapter(api_key="sk-or-test", client=live_client(transport), dry_run=False)
+        with self.assertRaises(ad.AdapterResponseError) as ctx:
+            adapter.chat_completion("a/b:free", [{"role": "user", "content": "x"}])
+        self.assertEqual(ctx.exception.finish_reason, "stop")
+        self.assertIn("content is missing", str(ctx.exception))
+        self.assertIn("finish_reason='stop'", str(ctx.exception))
+
+    def test_p8_null_content_without_finish_reason_still_raises(self):
+        payload = self._null_content_length_payload()
+        del payload["choices"][0]["finish_reason"]
+        transport = MockTransport([json_response(payload)])
+        adapter = ad.OpenRouterAdapter(api_key="sk-or-test", client=live_client(transport), dry_run=False)
+        with self.assertRaises(ad.AdapterResponseError) as ctx:
+            adapter.chat_completion("a/b:free", [{"role": "user", "content": "x"}])
+        self.assertIsNone(ctx.exception.finish_reason)
+
     def test_http_error_propagates(self):
         transport = MockTransport([text_response(400, "bad model")])
         adapter = ad.OpenRouterAdapter(api_key="sk-or-test", client=live_client(transport), dry_run=False)

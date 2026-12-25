@@ -101,6 +101,8 @@ __all__ = [
     "DEFAULT_FORECASTER_MODELS",
     "FALLBACK_FORECASTER_MODELS",
     "DEFAULT_MAX_TOKENS",
+    "DEFAULT_REASONING_MAX_TOKENS",
+    "REASONING_CAP_MODELS",
     "DEFAULT_DAILY_CALL_CAP",
     "DEFAULT_MAX_FALLBACKS",
     "DEFAULT_RUN_BUDGET_SECONDS",
@@ -205,6 +207,23 @@ DEFAULT_TEMPERATURE = 0.3
 # tokens and returned no content at max_tokens=2048); 4096 leaves room for
 # reasoning plus the visible answer.
 DEFAULT_MAX_TOKENS = 4096
+# P-8 (2026-12-25): the ':free' Nemotron models are reasoning-enabled by default
+# and spend max_tokens on hidden reasoning first. With the whole 4096 budget
+# spent on reasoning, OpenRouter returned HTTP 200 with finish_reason="length"
+# and message.content=null (live smoke 2026-12-25: 6 of 11 calls, 382.5 s =
+# ~61% of the run). reasoning.max_tokens caps the hidden reasoning budget:
+# probed live 2026-12-25 - super-vl (cap 256: 6.8 s) and lightning (cap 256:
+# 5.3 s) both answered finish_reason=stop with reasoning_tokens == cap and
+# non-empty content; nano-omni advertises supports_max_tokens=true. 1024 leaves
+# at least 3072 of max_tokens for the visible step-by-step answer + final format.
+DEFAULT_REASONING_MAX_TOKENS = 1024
+# Models that reason by default get the cap. glm-5.3 is reasoning-mandatory
+# (default effort "max"), so it is capped too. gemma-4-31b-it is reasoning-off
+# by default and is NOT capped: sending reasoning.max_tokens could turn
+# reasoning on for it. Every entry ends with ':free' like the roster.
+REASONING_CAP_MODELS: frozenset[str] = frozenset(DEFAULT_FORECASTER_MODELS) | frozenset(
+    {"z-ai/glm-5.3:free"}
+)
 # F6: how many fallback models to try per failed model slot.
 DEFAULT_MAX_FALLBACKS = 2
 # F8: hard cap on OpenRouter calls per UTC day (50/day ':free' limit -> 40
@@ -1036,6 +1055,7 @@ def _complete(
     sample: int = 0,
     temperature: float = DEFAULT_TEMPERATURE,
     max_tokens: int | None = DEFAULT_MAX_TOKENS,
+    reasoning_max_tokens: int | None = DEFAULT_REASONING_MAX_TOKENS,
     call_tracker: "DailyCallTracker | None" = None,
 ) -> dict[str, Any]:
     """Run one chat completion through the adapter; dry-run substitutes content.
@@ -1045,9 +1065,26 @@ def _complete(
 
     P-5: live empty content with finish_reason == "length" raises
     :class:`EmptyLengthCompletionError` (a hard failure for the breaker).
+    P-8: for models in :data:`REASONING_CAP_MODELS`, the request carries
+    ``reasoning: {"max_tokens": reasoning_max_tokens}`` so hidden reasoning
+    cannot spend the whole max_tokens budget (OpenRouter would then return
+    finish_reason=length with message.content=null; the adapter maps that null
+    to empty text and P-5 classifies it).
     P-6: every completion prints one line with model, elapsed_s, finish_reason
     and error, flushed immediately, so a cancelled job still leaves the trail.
     """
+    reasoning_body: dict[str, Any] | None = None
+    if reasoning_max_tokens is not None:
+        if (
+            isinstance(reasoning_max_tokens, bool)
+            or not isinstance(reasoning_max_tokens, int)
+            or reasoning_max_tokens < 1
+        ):
+            raise ValueError(
+                f"reasoning_max_tokens must be a positive integer, got {reasoning_max_tokens!r}"
+            )
+        if model in REASONING_CAP_MODELS:
+            reasoning_body = {"reasoning": {"max_tokens": reasoning_max_tokens}}
     if call_tracker is not None:
         call_tracker.consume(1)
     started = _monotonic()
@@ -1059,6 +1096,7 @@ def _complete(
             messages,
             temperature=temperature,
             max_tokens=max_tokens,
+            extra_body=reasoning_body,
             gate=gate,
             kind=kind,
             est_usd=0.0,
@@ -1625,6 +1663,9 @@ def _fill_question_record(
                 br_attempt["error"] = last_br_error
                 if isinstance(exc, EmptyLengthCompletionError):
                     br_attempt["finish_reason"] = exc.finish_reason
+                elif getattr(exc, "finish_reason", None) is not None:
+                    # P-8: AdapterResponseError carries finish_reason now
+                    br_attempt["finish_reason"] = exc.finish_reason
                 br_entry["attempts"].append(br_attempt)
                 # P-5: record_failure opens the breaker for hard failures only
                 # (HTTP 400/404/429, or empty content with finish_reason=length).
@@ -1709,6 +1750,9 @@ def _fill_question_record(
                 last_model_error = str(exc)
                 model_attempt["error"] = last_model_error
                 if isinstance(exc, EmptyLengthCompletionError):
+                    model_attempt["finish_reason"] = exc.finish_reason
+                elif getattr(exc, "finish_reason", None) is not None:
+                    # P-8: AdapterResponseError carries finish_reason now
                     model_attempt["finish_reason"] = exc.finish_reason
                 m_entry["attempts"].append(model_attempt)
                 # P-5: record_failure opens the breaker for hard failures only

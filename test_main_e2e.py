@@ -3216,6 +3216,250 @@ class TestP6ObservabilityAndP7RunBudget(_TempDirCase):
         self.assertEqual(summary_skip_count(records), 5)
 
 
+class StopNullContentOpenRouter:
+    """Live-shaped OpenRouter stub: selected models raise content-missing (finish_reason=stop)."""
+
+    def __init__(self, gate, bad_models=(), finish_reason="stop"):
+        self.gate = gate
+        self.dry_run = False
+        self.bad_models = set(bad_models)
+        self.finish_reason = finish_reason
+        self.calls = []
+
+    def chat_completion(
+        self,
+        model,
+        messages,
+        *,
+        temperature=0.3,
+        max_tokens=None,
+        extra_body=None,
+        gate=None,
+        kind="prediction",
+        est_usd=0.0,
+        **kwargs,
+    ):
+        self.calls.append({"model": model, "kind": kind, "extra_body": extra_body})
+        (gate or self.gate).authorize(kind, model=model, est_usd=0.0)
+        if model in self.bad_models:
+            raise ad.AdapterResponseError(
+                "POST https://openrouter.ai/api/v1/chat/completions: "
+                "choices[0].message.content is missing or not a string "
+                f"(finish_reason={self.finish_reason!r})",
+                finish_reason=self.finish_reason,
+            )
+        if kind == "base_rate":
+            content = json.dumps(
+                {"reference_class": "ref", "p0_percent": 40, "reasoning": "x"}
+            )
+        else:
+            content = "Probability: 40%"
+        return {
+            "dry_run": False,
+            "content": content,
+            "finish_reason": "stop",
+            "model": model,
+            "cost_usd": 0.0,
+            "usage": {},
+        }
+
+
+class TestP8ReasoningBudgetAndNullContent(_TempDirCase):
+    """P-8 (2026-12-25): reasoning.max_tokens cap + content=null/length classification."""
+
+    def _messages(self, qid=47101):
+        question = fixture_questions_by_id()[qid]
+        return question, mm.build_forecast_messages(
+            question, research_brief="", p0=None, p0_reason="", as_of="2026-12-28"
+        )
+
+    def test_p8_constants_and_reasoning_cap_roster(self):
+        self.assertEqual(mm.DEFAULT_REASONING_MAX_TOKENS, 1024)
+        self.assertGreater(mm.DEFAULT_REASONING_MAX_TOKENS, 0)
+        self.assertLess(mm.DEFAULT_REASONING_MAX_TOKENS, mm.DEFAULT_MAX_TOKENS)
+        self.assertEqual(
+            mm.REASONING_CAP_MODELS,
+            set(mm.DEFAULT_FORECASTER_MODELS) | {"z-ai/glm-5.3:free"},
+        )
+        self.assertNotIn("google/gemma-4-31b-it:free", mm.REASONING_CAP_MODELS)
+        self.assertTrue(all(m.endswith(":free") for m in mm.REASONING_CAP_MODELS))
+
+    def test_p8_dry_run_requests_carry_reasoning_cap_only_for_reasoning_models(self):
+        outcome = run_pipeline_for(
+            ["--dry-run", "--out", self.out, "--max-questions", "2"], env={}
+        )
+        bodies = [req["json_body"] for req in outcome["requests"]["openrouter"]]
+        self.assertTrue(bodies)
+        capped = 0
+        for body in bodies:
+            self.assertEqual(body["max_tokens"], mm.DEFAULT_MAX_TOKENS)
+            self.assertEqual(body["usage"], {"include": True})
+            if body["model"] in mm.REASONING_CAP_MODELS:
+                self.assertEqual(
+                    body["reasoning"], {"max_tokens": mm.DEFAULT_REASONING_MAX_TOKENS}
+                )
+                capped += 1
+            else:
+                self.assertNotIn("reasoning", body)
+        self.assertEqual(capped, len(bodies))  # dry-run fixture only calls the roster
+
+    def test_p8_complete_reasoning_cap_model_gating_and_validation(self):
+        gate = bg.BudgetGate(limit_remaining_usd=None)
+        openrouter = ad.OpenRouterAdapter(dry_run=True, free_only=True, gate=gate)
+        question, messages = self._messages()
+        primary = mm.DEFAULT_FORECASTER_MODELS[0]
+        with contextlib.redirect_stdout(io.StringIO()):
+            mm._complete(
+                openrouter,
+                primary,
+                messages,
+                gate=gate,
+                kind="prediction",
+                question=question,
+                dry_llm=mm.DryRunLLM(),
+            )
+        body = openrouter.client.dry_run_log[-1].public_dict()["json_body"]
+        self.assertEqual(body["reasoning"], {"max_tokens": mm.DEFAULT_REASONING_MAX_TOKENS})
+        # gemma is reasoning-off by default -> the cap must not be sent
+        with contextlib.redirect_stdout(io.StringIO()):
+            mm._complete(
+                openrouter,
+                "google/gemma-4-31b-it:free",
+                messages,
+                gate=gate,
+                kind="prediction",
+                question=question,
+                dry_llm=mm.DryRunLLM(),
+            )
+        body_gemma = openrouter.client.dry_run_log[-1].public_dict()["json_body"]
+        self.assertNotIn("reasoning", body_gemma)
+        # explicit None disables the cap
+        with contextlib.redirect_stdout(io.StringIO()):
+            mm._complete(
+                openrouter,
+                primary,
+                messages,
+                gate=gate,
+                kind="prediction",
+                question=question,
+                dry_llm=mm.DryRunLLM(),
+                reasoning_max_tokens=None,
+            )
+        body_off = openrouter.client.dry_run_log[-1].public_dict()["json_body"]
+        self.assertNotIn("reasoning", body_off)
+        # invalid values are rejected before any request leaves the process
+        before = len(openrouter.client.dry_run_log)
+        for bad in (0, -1, True, "1024", 1.5):
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(ValueError):
+                    mm._complete(
+                        openrouter,
+                        primary,
+                        messages,
+                        gate=gate,
+                        kind="prediction",
+                        question=question,
+                        dry_llm=mm.DryRunLLM(),
+                        reasoning_max_tokens=bad,
+                    )
+        self.assertEqual(len(openrouter.client.dry_run_log), before)
+
+    def test_p8_null_content_length_from_real_adapter_is_empty_length_hard_failure(self):
+        import test_adapters_and_cal as tac
+
+        gate = bg.BudgetGate(limit_remaining_usd=None)
+        bad = mm.DEFAULT_FORECASTER_MODELS[0]
+        payload = {
+            "id": "gen-p8",
+            "model": bad,
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "length",
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "reasoning": "hidden reasoning used the whole budget",
+                    },
+                }
+            ],
+            "usage": {
+                "prompt_tokens": 300,
+                "completion_tokens": 4096,
+                "total_tokens": 4396,
+                "cost": 0.0,
+                "completion_tokens_details": {"reasoning_tokens": 4096},
+            },
+        }
+        transport = tac.MockTransport([tac.json_response(payload)])
+        adapter = ad.OpenRouterAdapter(
+            api_key="sk-or-test", client=tac.live_client(transport), dry_run=False, gate=gate
+        )
+        question, messages = self._messages()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            with self.assertRaises(mm.EmptyLengthCompletionError) as ctx:
+                mm._complete(
+                    adapter,
+                    bad,
+                    messages,
+                    gate=gate,
+                    kind="prediction",
+                    question=question,
+                    dry_llm=mm.DryRunLLM(),
+                )
+        self.assertEqual(ctx.exception.finish_reason, "length")
+        self.assertEqual(ctx.exception.model, bad)
+        self.assertEqual(ctx.exception.max_tokens, mm.DEFAULT_MAX_TOKENS)
+        lines = [line for line in buf.getvalue().splitlines() if line.strip()]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("finish_reason=length", lines[0])
+        self.assertIn("error=EmptyLengthCompletionError", lines[0])
+        cb = mm.ModelCircuitBreaker()
+        self.assertTrue(cb.record_failure(bad, ctx.exception))
+        self.assertEqual(cb.snapshot()[bad], "empty content (finish_reason=length)")
+        body = transport.requests[0].json_body
+        self.assertEqual(body["reasoning"], {"max_tokens": mm.DEFAULT_REASONING_MAX_TOKENS})
+        self.assertEqual(body["max_tokens"], mm.DEFAULT_MAX_TOKENS)
+
+    def test_p8_null_content_stop_error_records_finish_reason_without_opening_breaker(self):
+        gate = bg.BudgetGate(limit_remaining_usd=None)  # tier C: 1 forecaster
+        bad = mm.DEFAULT_FORECASTER_MODELS[0]
+        openrouter = StopNullContentOpenRouter(gate, bad_models={bad}, finish_reason="stop")
+        breaker = mm.ModelCircuitBreaker()
+        question = fixture_questions_by_id()[47101]
+        record = mm.process_question(
+            question,
+            run_id="p8stop",
+            dry_run=False,
+            as_of="2026-12-28",
+            research_hint="brief",
+            gate=gate,
+            metaculus=StubMetaculus(),
+            openrouter=openrouter,
+            asknews=ad.AskNewsAdapter(dry_run=True, gate=gate),
+            dry_llm=mm.DryRunLLM(),
+            breaker=breaker,
+        )
+        self.assertTrue(record["submitted"])
+        attempt = record["base_rate"]["attempts"][0]
+        self.assertEqual(attempt["model"], bad)
+        self.assertEqual(attempt["finish_reason"], "stop")
+        self.assertIn("content is missing", attempt["error"])
+        self.assertTrue(record["base_rate"]["fallback_used"])
+        # non-length null content stays a soft failure: breaker stays closed
+        self.assertEqual(breaker.snapshot(), {})
+        # every call carries the reasoning cap for the nemotron primary
+        capped = [c for c in openrouter.calls if c["model"] in mm.REASONING_CAP_MODELS]
+        self.assertTrue(capped)
+        self.assertTrue(
+            all(
+                c["extra_body"] == {"reasoning": {"max_tokens": mm.DEFAULT_REASONING_MAX_TOKENS}}
+                for c in capped
+            )
+        )
+
+
 def summary_skip_count(records):
     return sum(1 for r in records if r.get("skip_reason") == "run_budget_exhausted")
 
