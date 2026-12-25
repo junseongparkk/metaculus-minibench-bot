@@ -75,6 +75,7 @@ import math
 import os
 import re
 import sys
+import time
 from dataclasses import asdict
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -102,10 +103,12 @@ __all__ = [
     "DEFAULT_MAX_TOKENS",
     "DEFAULT_DAILY_CALL_CAP",
     "DEFAULT_MAX_FALLBACKS",
+    "DEFAULT_RUN_BUDGET_SECONDS",
     "STATE_RESET_ENV_FLAG",
     "FORECAST_TYPES",
     "SUPPORTED_TYPES",
     "ResponseParseError",
+    "EmptyLengthCompletionError",
     "LiveGuardError",
     "DailyCallCapError",
     "DailyCallTracker",
@@ -154,17 +157,24 @@ DEFAULT_STATE_PATH = ss.DEFAULT_STATE_PATH
 # ("Function ... not found for account"), so slot 1 is now
 # nvidia/nemotron-3.5-super-vl:free (probed live 2026-12-24: HTTP 200, content
 # in 18.9 s / 657 tokens at max_tokens=1024).
+# 2026-12-25 (P-4): the live smoke retest showed glm-5.3 and gemma-4-31b at
+# HTTP 429 and flint-v1.1 at 200 with finish_reason=length after 229 s and
+# empty content. The roster is now the three nvidia ':free' models that each
+# answered finish_reason=stop with visible content in the 2026-12-25 probe
+# (super-vl 17.3 s, lightning 21.4 s, nano-omni 10.0 s, all cost 0).
 DEFAULT_FORECASTER_MODELS: tuple[str, ...] = (
-    "z-ai/glm-5.3:free",
     "nvidia/nemotron-3.5-super-vl:free",
-    "google/gemma-4-31b-it:free",
+    "nvidia/nemotron-3.5-lightning:free",
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
 )
 
-# Verified ':free' fallbacks if a primary model is retired or rate-limited
-# (checked against the same catalog on 2026-12-23).
+# ':free' fallbacks if a primary model is retired or rate-limited. Both were
+# HTTP 429 on 2026-12-25 (fail in ~0.1 s, cheap) and revive when the shared
+# pool recovers. recursive/flint-v1.1:free was REMOVED (P-4): it spent 4096
+# completion tokens on hidden reasoning and returned empty content in 229 s.
 FALLBACK_FORECASTER_MODELS: tuple[str, ...] = (
-    "prime-intellect/intellect-4:free",
-    "recursive/flint-v1.1:free",
+    "z-ai/glm-5.3:free",
+    "google/gemma-4-31b-it:free",
 )
 
 # Metaculus forecast_type values requested from GET /api/posts/.
@@ -200,6 +210,12 @@ DEFAULT_MAX_FALLBACKS = 2
 # F8: hard cap on OpenRouter calls per UTC day (50/day ':free' limit -> 40
 # with a safety buffer). Persisted in the state file as daily_calls.
 DEFAULT_DAILY_CALL_CAP = 40
+# P-7: run wall-clock budget in seconds. Once this much time has elapsed since
+# the pipeline started, no new question is started: each remaining question is
+# written as a skipped record (skip_reason "run_budget_exhausted") and the run
+# exits normally with its report. The 35-minute GitHub job timeout stays as a
+# safety net only. 0 (--run-budget-seconds 0) disables the budget.
+DEFAULT_RUN_BUDGET_SECONDS = 25 * 60
 RAW_EXCERPT_CHARS = 400
 COMMENT_MAX_CHARS = 4000
 DEFAULT_AS_OF = "2026-12-28"
@@ -270,6 +286,30 @@ class DailyCallCapError(RuntimeError):
     """Raised when the per-UTC-day OpenRouter call budget is exhausted."""
 
 
+class EmptyLengthCompletionError(ResponseParseError):
+    """Empty content with finish_reason == 'length' (hidden reasoning hit max_tokens).
+
+    P-5: a ':free' reasoning model can spend every max_token on hidden
+    reasoning and stop at the cap with no visible content (observed live:
+    flint-v1.1 returned empty content after 229 s). Re-calling the same model
+    in the same run only burns daily calls and minutes, so the circuit breaker
+    treats this as a hard failure (run-level block).
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        model: str | None = None,
+        finish_reason: str | None = "length",
+        max_tokens: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.model = model
+        self.finish_reason = finish_reason
+        self.max_tokens = max_tokens
+
+
 def _is_uncertain_submit_status(status: Any) -> bool:
     """True for HTTP statuses that leave the submit outcome unknown.
 
@@ -333,13 +373,15 @@ class DailyCallTracker:
 
 
 class ModelCircuitBreaker:
-    """Run-level circuit breaker for hard OpenRouter model failures (F9).
+    """Run-level circuit breaker for hard OpenRouter model failures (F9, P-5).
 
     A ':free' model that fails hard once - HTTP 400/404 (the model is unusable
-    on OpenRouter right now) or HTTP 429 after the client's retries (the shared
-    upstream pool is rate limiting) - is opened for the rest of the run, so
-    later slots and later questions do not spend daily calls on the same
-    failing model. Non-hard failures (parse errors, empty content, timeouts)
+    on OpenRouter right now), HTTP 429 after the client's retries (the shared
+    upstream pool is rate limiting), or P-5: empty content with
+    finish_reason == "length" (hidden reasoning exhausted max_tokens and no
+    visible answer was produced) - is opened for the rest of the run, so later
+    slots and later questions do not spend daily calls on the same failing
+    model. Non-hard failures (parse errors on non-empty content, timeouts, 5xx)
     leave the model closed.
     """
 
@@ -366,8 +408,21 @@ class ModelCircuitBreaker:
         return dict(self.opened)
 
 
+def _is_empty_length_completion(content: Any, finish_reason: Any) -> bool:
+    """P-5: True when a completion has no visible content and stopped at the token cap."""
+    text = content if isinstance(content, str) else ""
+    return not text.strip() and finish_reason == "length"
+
+
 def _hard_failure_reason(exc: BaseException) -> str | None:
-    """HTTP status reason for a hard model failure, else ``None``."""
+    """Reason string for a hard model failure (opens the breaker), else ``None``.
+
+    Hard: HTTP 400/404/429 after the adapter's retries (F9) and P-5 empty
+    content with finish_reason == "length" (raised as
+    :class:`EmptyLengthCompletionError` by ``_complete``).
+    """
+    if isinstance(exc, EmptyLengthCompletionError):
+        return "empty content (finish_reason=length)"
     if isinstance(exc, ad.AdapterHTTPError):
         status = exc.status
     elif isinstance(exc, ad.RetryExhaustedError):
@@ -948,6 +1003,27 @@ def check_live_guard(env: Mapping[str, Any] | None) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
+def _monotonic() -> float:
+    """Monotonic seconds; tests patch this to drive the P-7 run budget."""
+    return time.monotonic()
+
+
+def _format_completion_log(
+    model: str,
+    kind: str,
+    elapsed_s: float,
+    finish_reason: Any,
+    error_text: str,
+) -> str:
+    """P-6: one ASCII line per completion (model, elapsed, finish_reason, error)."""
+    err = " ".join(str(error_text or "none").split())[:300]
+    reason = "none" if finish_reason is None else " ".join(str(finish_reason).split())[:60]
+    return (
+        f"[futureeval-bot] complete model={model} kind={kind} "
+        f"elapsed_s={elapsed_s:.1f} finish_reason={reason} error={err}"
+    )
+
+
 def _complete(
     openrouter: ad.OpenRouterAdapter,
     model: str,
@@ -966,36 +1042,68 @@ def _complete(
 
     ``call_tracker`` enforces the daily OpenRouter call cap: the counter is
     incremented (and persisted) before the request leaves the process.
+
+    P-5: live empty content with finish_reason == "length" raises
+    :class:`EmptyLengthCompletionError` (a hard failure for the breaker).
+    P-6: every completion prints one line with model, elapsed_s, finish_reason
+    and error, flushed immediately, so a cancelled job still leaves the trail.
     """
     if call_tracker is not None:
         call_tracker.consume(1)
-    response = openrouter.chat_completion(
-        model,
-        messages,
-        temperature=temperature,
-        max_tokens=max_tokens,
-        gate=gate,
-        kind=kind,
-        est_usd=0.0,
-    )
-    if openrouter.dry_run:
-        content = dry_llm.respond(kind=kind, question=question, model=model, sample=sample)
-        return {
-            "content": content,
-            "dry_run": True,
-            "model": model,
-            "usd": 0.0,
-            "usage": {},
-            "finish_reason": None,
-        }
-    return {
-        "content": response.get("content", ""),
-        "dry_run": False,
-        "model": response.get("model", model),
-        "usd": float(response.get("cost_usd", 0.0) or 0.0),
-        "usage": response.get("usage", {}) or {},
-        "finish_reason": response.get("finish_reason"),
-    }
+    started = _monotonic()
+    finish_reason: Any = None
+    error_text = "none"
+    try:
+        response = openrouter.chat_completion(
+            model,
+            messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            gate=gate,
+            kind=kind,
+            est_usd=0.0,
+        )
+        if openrouter.dry_run:
+            content = dry_llm.respond(kind=kind, question=question, model=model, sample=sample)
+            result = {
+                "content": content,
+                "dry_run": True,
+                "model": model,
+                "usd": 0.0,
+                "usage": {},
+                "finish_reason": None,
+            }
+        else:
+            content = response.get("content", "")
+            result = {
+                "content": content,
+                "dry_run": False,
+                "model": response.get("model", model),
+                "usd": float(response.get("cost_usd", 0.0) or 0.0),
+                "usage": response.get("usage", {}) or {},
+                "finish_reason": response.get("finish_reason"),
+            }
+        finish_reason = result.get("finish_reason")
+        if _is_empty_length_completion(content, finish_reason):
+            raise EmptyLengthCompletionError(
+                f"model {model} returned empty content with finish_reason=length "
+                f"(max_tokens={max_tokens} exhausted by hidden reasoning)",
+                model=model,
+                finish_reason=finish_reason,
+                max_tokens=max_tokens,
+            )
+        return result
+    except BaseException as exc:
+        error_text = f"{type(exc).__name__}: {exc}"
+        if finish_reason is None:
+            finish_reason = getattr(exc, "finish_reason", None)
+        raise
+    finally:
+        elapsed = _monotonic() - started
+        print(
+            _format_completion_log(model, kind, elapsed, finish_reason, error_text),
+            flush=True,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1515,9 +1623,12 @@ def _fill_question_record(
             except (ResponseParseError, ad.AdapterError, bg.BudgetGateError) as exc:
                 last_br_error = str(exc)
                 br_attempt["error"] = last_br_error
+                if isinstance(exc, EmptyLengthCompletionError):
+                    br_attempt["finish_reason"] = exc.finish_reason
                 br_entry["attempts"].append(br_attempt)
-                if isinstance(exc, ad.AdapterError):
-                    breaker.record_failure(candidate, exc)
+                # P-5: record_failure opens the breaker for hard failures only
+                # (HTTP 400/404/429, or empty content with finish_reason=length).
+                breaker.record_failure(candidate, exc)
                 continue
             p0 = parsed_br["p0"]
             p0_reason = parsed_br.get("reference_class") or ""
@@ -1597,9 +1708,12 @@ def _fill_question_record(
             except (ResponseParseError, ad.AdapterError, bg.BudgetGateError) as exc:
                 last_model_error = str(exc)
                 model_attempt["error"] = last_model_error
+                if isinstance(exc, EmptyLengthCompletionError):
+                    model_attempt["finish_reason"] = exc.finish_reason
                 m_entry["attempts"].append(model_attempt)
-                if isinstance(exc, ad.AdapterError):
-                    breaker.record_failure(candidate, exc)
+                # P-5: record_failure opens the breaker for hard failures only
+                # (HTTP 400/404/429, or empty content with finish_reason=length).
+                breaker.record_failure(candidate, exc)
                 continue
             m_entry["name"] = candidate
             m_entry["raw_excerpt"] = str(content)[:RAW_EXCERPT_CHARS]
@@ -1724,8 +1838,16 @@ def _fill_question_record(
 # ---------------------------------------------------------------------------
 
 
+def _record_json_line(record: Mapping[str, Any]) -> str:
+    """One deterministic JSONL line for a run-report record (ASCII only)."""
+    return json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n"
+
+
 def run_pipeline(
-    args: argparse.Namespace, env: Mapping[str, Any] | None = None
+    args: argparse.Namespace,
+    env: Mapping[str, Any] | None = None,
+    *,
+    clock: Any = None,
 ) -> dict[str, Any]:
     """Run the dry-run (default) or live pipeline and write the JSONL report.
 
@@ -1733,9 +1855,20 @@ def run_pipeline(
     ``requests`` holds the public (redacted) dry-run request records per
     adapter. In dry-run no request leaves the process and no forecast is
     submitted; the report lines carry ``"submitted": false``.
+
+    P-6: each question record is appended to the report and flushed as soon as
+    the question finishes, so a cancelled/timed-out job still leaves its JSONL.
+    P-7: after the run wall-clock budget (``--run-budget-seconds``, default 25
+    minutes) no new question is started; remaining questions become skipped
+    records (``skip_reason "run_budget_exhausted"``) and the run exits normally.
+    ``clock`` is an optional monotonic-seconds callable for tests.
     """
     env_map = {} if env is None else dict(env)
     dry_run = not bool(getattr(args, "live", False))
+    # P-7: the run wall-clock budget is measured from pipeline entry (listing
+    # and key-limit calls included) up to the question loop.
+    active_clock = _monotonic if clock is None else clock
+    run_started = active_clock()
 
     max_questions = getattr(args, "max_questions", None)
     if max_questions is not None:
@@ -1876,39 +2009,70 @@ def run_pipeline(
         "|".join(str(q.get("id")) for q in questions).encode("utf-8")
     ).hexdigest()[:12]
 
+    run_budget_seconds = getattr(args, "run_budget_seconds", DEFAULT_RUN_BUDGET_SECONDS)
+    if run_budget_seconds is None:
+        run_budget_seconds = DEFAULT_RUN_BUDGET_SECONDS
+    if (
+        isinstance(run_budget_seconds, bool)
+        or not isinstance(run_budget_seconds, (int, float))
+        or not math.isfinite(float(run_budget_seconds))
+        or float(run_budget_seconds) < 0.0
+    ):
+        raise ValueError(
+            f"run_budget_seconds must be a non-negative number, got {run_budget_seconds!r}"
+        )
+    active_budget: float | None = (
+        float(run_budget_seconds) if float(run_budget_seconds) > 0.0 else None
+    )
+
     records: list[dict[str, Any]] = []
     circuit_breaker = ModelCircuitBreaker()
-    for question in questions:
-        record = process_question(
-            question,
-            run_id=run_id,
-            dry_run=dry_run,
-            as_of=as_of,
-            research_hint=mock_research.get(question.get("id")),
-            gate=gate,
-            metaculus=metaculus,
-            openrouter=openrouter,
-            asknews=asknews,
-            dry_llm=dry_llm,
-            state_store=state_store,
-            fallback_models=FALLBACK_FORECASTER_MODELS,
-            max_fallbacks=DEFAULT_MAX_FALLBACKS,
-            call_tracker=call_tracker,
-            breaker=circuit_breaker,
-            cal_750=cal_750,
-            binary_method=binary_method,
-            numeric_method=numeric_method,
-        )
-        records.append(record)
+    budget_skipped = 0
+    budget_exhausted = False
 
     out_abs = os.path.abspath(out_path)
     out_dir = os.path.dirname(out_abs)
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
+    # P-6: append+flush each question record right after the question finishes.
     with open(out_abs, "w", encoding="utf-8", newline="\n") as fh:
-        for record in records:
-            line = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-            fh.write(line + "\n")
+        for question in questions:
+            if active_budget is not None and (active_clock() - run_started) >= active_budget:
+                budget_exhausted = True
+                budget_skipped += 1
+                record = _new_record(run_id, question, dry_run=dry_run, as_of=as_of)
+                record["skipped"] = True
+                record["skip_reason"] = "run_budget_exhausted"
+                record["error"] = (
+                    f"run wall-clock budget exceeded ({active_budget:.0f}s); "
+                    "question deferred to next run"
+                )
+                record["budget"] = gate.snapshot()
+            else:
+                record = process_question(
+                    question,
+                    run_id=run_id,
+                    dry_run=dry_run,
+                    as_of=as_of,
+                    research_hint=mock_research.get(question.get("id")),
+                    gate=gate,
+                    metaculus=metaculus,
+                    openrouter=openrouter,
+                    asknews=asknews,
+                    dry_llm=dry_llm,
+                    state_store=state_store,
+                    fallback_models=FALLBACK_FORECASTER_MODELS,
+                    max_fallbacks=DEFAULT_MAX_FALLBACKS,
+                    call_tracker=call_tracker,
+                    breaker=circuit_breaker,
+                    cal_750=cal_750,
+                    binary_method=binary_method,
+                    numeric_method=numeric_method,
+                )
+            records.append(record)
+            fh.write(_record_json_line(record))
+            fh.flush()
+    run_elapsed = active_clock() - run_started
 
     requests = {
         "metaculus": [r.public_dict() for r in metaculus.client.dry_run_log],
@@ -1958,6 +2122,10 @@ def run_pipeline(
         "daily_calls_used": daily_used,
         "daily_calls_remaining": daily_remaining,
         "daily_call_cap_reached": bool(cap_reached),
+        "run_budget_seconds": active_budget,
+        "run_budget_exhausted": bool(budget_exhausted),
+        "run_budget_skipped_questions": budget_skipped,
+        "run_elapsed_seconds": round(max(0.0, run_elapsed), 3),
         "as_of": as_of,
         "tier_changes": [dict(change) for change in gate.tier_changes],
         "request_counts": {name: len(reqs) for name, reqs in requests.items()},
@@ -1976,6 +2144,16 @@ def _positive_int(text: str) -> int:
         raise argparse.ArgumentTypeError(f"expected a positive integer, got {text!r}") from exc
     if value < 1:
         raise argparse.ArgumentTypeError(f"expected a positive integer, got {text!r}")
+    return value
+
+
+def _non_negative_int(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"expected a non-negative integer, got {text!r}") from exc
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"expected a non-negative integer, got {text!r}")
     return value
 
 
@@ -2029,7 +2207,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-questions",
         type=_positive_int,
         default=None,
-        help="process at most N questions",
+        help="process at most N questions (smoke runs: e.g. --max-questions 2)",
+    )
+    parser.add_argument(
+        "--run-budget-seconds",
+        type=_non_negative_int,
+        default=DEFAULT_RUN_BUDGET_SECONDS,
+        help=(
+            "run wall-clock budget in seconds: once exceeded, no new question is started; "
+            "the remaining questions are recorded as skipped (skip_reason "
+            "'run_budget_exhausted') and the run exits normally "
+            f"(default: {DEFAULT_RUN_BUDGET_SECONDS}; 0 disables the budget)"
+        ),
     )
     parser.add_argument(
         "--out",
@@ -2141,7 +2330,8 @@ def main(argv: Sequence[str] | None = None, env: Mapping[str, Any] | None = None
     print(
         "[futureeval-bot] mode={mode} run_id={run_id} tier={tier} limit_remaining={limit} "
         "questions={loaded} validated={validated} submitted={submitted} skipped={skipped} "
-        "already_submitted={already} errors={errors} out={out}".format(
+        "already_submitted={already} errors={errors} out={out} "
+        "run_budget_exhausted={budget_hit} run_budget_skipped={budget_skip} elapsed_s={elapsed}".format(
             mode=summary["mode"],
             run_id=summary["run_id"],
             tier=summary["tier"],
@@ -2153,8 +2343,16 @@ def main(argv: Sequence[str] | None = None, env: Mapping[str, Any] | None = None
             already=summary.get("already_submitted_skipped", 0),
             errors=summary["errors"],
             out=summary["out"],
+            budget_hit=summary.get("run_budget_exhausted"),
+            budget_skip=summary.get("run_budget_skipped_questions"),
+            elapsed=summary.get("run_elapsed_seconds"),
         )
     )
+    if summary.get("run_budget_exhausted"):
+        print(
+            "[futureeval-bot] run wall-clock budget exhausted: no new question was started; "
+            "remaining questions deferred to the next run"
+        )
     if summary["mode"] == "dry_run":
         print("[futureeval-bot] dry-run: 0 forecast POSTs sent; payloads were validated only")
     else:

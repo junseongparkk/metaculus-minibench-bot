@@ -13,6 +13,13 @@
 #     adaptive --numeric-aggregate robust_mean, applied 2026-12-24) and does NOT
 #     enable the optional 750 calibration layer (calibration_750.py stays in the
 #     repository, default OFF, for offline reference / future re-testing).
+#   * 2026-12-25 (P-6/P-7): the forecast step runs with PYTHONUNBUFFERED=1 and
+#     main.py appends+flushes logs/run_report.jsonl after every question (one
+#     'complete model=... elapsed_s=... finish_reason=... error=...' line per
+#     completion), and stops starting new questions after a 25-minute run
+#     wall-clock budget (--run-budget-seconds; the 35-minute job timeout is
+#     only a safety net). A manual smoke run can limit questions with
+#     workflow_dispatch input max_questions (empty on scheduled runs).
 #   * repository secrets (Settings -> Secrets and variables -> Actions):
 #       METACULUS_TOKEN        bot API token
 #       OPENROUTER_API_KEY     tournament-issued key only (never a personal key)
@@ -75,6 +82,11 @@ name: FutureEval forecast bot
 
 on:
   workflow_dispatch:
+    inputs:
+      max_questions:
+        description: "Optional smoke limit: process at most N questions (empty = all open questions)"
+        required: false
+        default: ""
   schedule:
     - cron: "7,27,47 * * * *"
     - cron: "0 4 1 * *"
@@ -163,7 +175,9 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          python3 main.py --live --tournament "${METACULUS_TOURNAMENT_SLUG}" --daily-call-cap 40 --binary-aggregate adaptive --numeric-aggregate robust_mean --out logs/run_report.jsonl --state-path logs/submission_state.json | tee bot.log
+          extra_args=()
+          if [ -n "${MAX_QUESTIONS:-}" ]; then extra_args+=(--max-questions "${MAX_QUESTIONS}"); fi
+          python3 main.py --live --tournament "${METACULUS_TOURNAMENT_SLUG}" --daily-call-cap 40 --binary-aggregate adaptive --numeric-aggregate robust_mean --out logs/run_report.jsonl --state-path logs/submission_state.json "${extra_args[@]}" | tee bot.log
           echo "### Forecast run finished" >> "$GITHUB_STEP_SUMMARY"
         env:
           METACULUS_ALLOW_LIVE: "1"
@@ -175,6 +189,10 @@ jobs:
           # Actions -> Variables). If unset/empty the live run exits 2 without
           # listing or submitting any question.
           METACULUS_TOURNAMENT_SLUG: ${{ vars.METACULUS_TOURNAMENT_SLUG }}
+          # P-6: unbuffered stdout so bot.log survives a cancelled/timed-out job.
+          PYTHONUNBUFFERED: "1"
+          # P-7: optional workflow_dispatch smoke limit (empty on scheduled runs).
+          MAX_QUESTIONS: ${{ inputs.max_questions }}
 
       # F1: save the state on every exit path (always()) so the next 20-minute
       # cron sees what was already submitted. The hashFiles guard skips the save

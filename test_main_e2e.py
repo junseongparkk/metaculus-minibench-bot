@@ -1742,6 +1742,7 @@ class TestFileHygiene(unittest.TestCase):
             "dataclasses",
             "datetime",
             "decimal",
+            "time",
             "typing",
             "adapters",
             "aggregate",
@@ -2791,6 +2792,55 @@ class TestFallbackModelsAndTokenBudget(_TempDirCase):
         self.assertIn("attempts", rec["models"][0])
 
 
+class EmptyLengthOpenRouter:
+    """Live-shaped OpenRouter stub: selected models stop at length with empty content."""
+
+    def __init__(self, gate, bad_models=(), finish_reason="length"):
+        self.gate = gate
+        self.dry_run = False
+        self.bad_models = set(bad_models)
+        self.finish_reason = finish_reason
+        self.calls = []
+
+    def chat_completion(
+        self,
+        model,
+        messages,
+        *,
+        temperature=0.3,
+        max_tokens=None,
+        gate=None,
+        kind="prediction",
+        est_usd=0.0,
+        **kwargs,
+    ):
+        self.calls.append({"model": model, "kind": kind})
+        (gate or self.gate).authorize(kind, model=model, est_usd=0.0)
+        if model in self.bad_models:
+            return {
+                "dry_run": False,
+                "content": "",
+                "finish_reason": self.finish_reason,
+                "model": model,
+                "cost_usd": 0.0,
+                "usage": {},
+            }
+        if kind == "base_rate":
+            content = json.dumps(
+                {"reference_class": "ref", "p0_percent": 40, "reasoning": "x"}
+            )
+        else:
+            content = "Probability: 40%"
+        return {
+            "dry_run": False,
+            "content": content,
+            "finish_reason": "stop",
+            "model": model,
+            "cost_usd": 0.0,
+            "usage": {},
+        }
+
+
 class TestCircuitBreakerAndFailFast(unittest.TestCase):
     """F9 (2026-12-24): run-level circuit breaker and early question abort."""
 
@@ -2864,6 +2914,310 @@ class TestCircuitBreakerAndFailFast(unittest.TestCase):
         self.assertIn("nvidia/nemotron-3.5-super-vl:free", mm.DEFAULT_FORECASTER_MODELS)
         self.assertNotIn("nvidia/nemotron-3-ultra-550b-a55b:free", mm.DEFAULT_FORECASTER_MODELS)
         self.assertEqual(mm.DEFAULT_MAX_TOKENS, 4096)
+
+    def test_p4_roster_is_the_three_20261225_verified_free_models(self):
+        self.assertEqual(
+            mm.DEFAULT_FORECASTER_MODELS,
+            (
+                "nvidia/nemotron-3.5-super-vl:free",
+                "nvidia/nemotron-3.5-lightning:free",
+                "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+            ),
+        )
+        self.assertEqual(
+            mm.FALLBACK_FORECASTER_MODELS,
+            ("z-ai/glm-5.3:free", "google/gemma-4-31b-it:free"),
+        )
+        self.assertTrue(all(m.endswith(":free") for m in mm.DEFAULT_FORECASTER_MODELS))
+        self.assertTrue(all(m.endswith(":free") for m in mm.FALLBACK_FORECASTER_MODELS))
+        for model in ("recursive/flint-v1.1:free", "prime-intellect/intellect-4:free"):
+            self.assertNotIn(model, mm.DEFAULT_FORECASTER_MODELS)
+            self.assertNotIn(model, mm.FALLBACK_FORECASTER_MODELS)
+
+    def test_p5_hard_failure_classification_empty_length(self):
+        cb = mm.ModelCircuitBreaker()
+        exc = mm.EmptyLengthCompletionError(
+            "empty", model="a/b:free", finish_reason="length", max_tokens=4096
+        )
+        self.assertTrue(cb.record_failure("a/b:free", exc))
+        self.assertEqual(cb.snapshot()["a/b:free"], "empty content (finish_reason=length)")
+        self.assertTrue(cb.is_open("a/b:free"))
+        # empty content alone (finish_reason stop/None) stays a plain parse error
+        self.assertFalse(cb.record_failure("c/d:free", mm.ResponseParseError("empty completion text")))
+        self.assertFalse(cb.is_open("c/d:free"))
+        self.assertTrue(mm._is_empty_length_completion("", "length"))
+        self.assertTrue(mm._is_empty_length_completion("  \n\t ", "length"))
+        self.assertFalse(mm._is_empty_length_completion("", "stop"))
+        self.assertFalse(mm._is_empty_length_completion("", None))
+        self.assertFalse(mm._is_empty_length_completion("Probability: 40%", "length"))
+
+    def test_p5_empty_length_completion_opens_breaker_for_rest_of_run(self):
+        gate = bg.BudgetGate(limit_remaining_usd=None)  # tier C: 1 forecaster
+        bad = mm.DEFAULT_FORECASTER_MODELS[0]
+        openrouter = EmptyLengthOpenRouter(gate, bad_models={bad})
+        breaker = mm.ModelCircuitBreaker()
+        qs = fixture_questions_by_id()
+        records = []
+        for qid in (47101, 47102):
+            records.append(
+                mm.process_question(
+                    qs[qid],
+                    run_id="p5",
+                    dry_run=False,
+                    as_of="2026-12-28",
+                    research_hint="brief",
+                    gate=gate,
+                    metaculus=StubMetaculus(),
+                    openrouter=openrouter,
+                    asknews=ad.AskNewsAdapter(dry_run=True, gate=gate),
+                    dry_llm=mm.DryRunLLM(),
+                    breaker=breaker,
+                )
+            )
+        first = records[0]
+        self.assertTrue(first["submitted"])
+        attempt = first["base_rate"]["attempts"][0]
+        self.assertEqual(attempt["model"], bad)
+        self.assertEqual(attempt["finish_reason"], "length")
+        self.assertIn("finish_reason=length", attempt["error"])
+        self.assertTrue(first["base_rate"]["fallback_used"])
+        self.assertEqual(first["base_rate"]["model"], mm.FALLBACK_FORECASTER_MODELS[0])
+        self.assertEqual(breaker.snapshot()[bad], "empty content (finish_reason=length)")
+        # the empty-length model is never called again in this run (question 2)
+        self.assertEqual(openrouter.calls.count({"model": bad, "kind": "base_rate"}), 1)
+        self.assertEqual(openrouter.calls.count({"model": bad, "kind": "prediction"}), 0)
+        second = records[1]
+        self.assertTrue(second["submitted"])
+        self.assertTrue(all(a["model"] != bad for a in second["base_rate"]["attempts"]))
+        self.assertTrue(
+            all(
+                a["model"] != bad
+                for m in second["models"]
+                for a in m["attempts"]
+            )
+        )
+
+    def test_p5_length_with_nonempty_content_does_not_open_breaker(self):
+        gate = bg.BudgetGate(limit_remaining_usd=None)
+        openrouter = StubLiveOpenRouter(gate, finish_reason="length")
+        breaker = mm.ModelCircuitBreaker()
+        question = fixture_questions_by_id()[47101]
+        record = mm.process_question(
+            question,
+            run_id="p5b",
+            dry_run=False,
+            as_of="2026-12-28",
+            research_hint="brief",
+            gate=gate,
+            metaculus=StubMetaculus(),
+            openrouter=openrouter,
+            asknews=ad.AskNewsAdapter(dry_run=True, gate=gate),
+            dry_llm=mm.DryRunLLM(),
+            breaker=breaker,
+        )
+        self.assertTrue(record["submitted"])
+        self.assertEqual(record["models"][0]["finish_reason"], "length")
+        self.assertEqual(breaker.snapshot(), {})
+
+
+class _FakeClock:
+    """Deterministic monotonic clock for the P-7 run-budget tests."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+
+class TestP6ObservabilityAndP7RunBudget(_TempDirCase):
+    """P-6 completion log / incremental report and P-7 wall-clock budget."""
+
+    def test_p5_p6_complete_empty_length_raises_and_logs_one_line(self):
+        gate = bg.BudgetGate(limit_remaining_usd=None)
+        bad = mm.DEFAULT_FORECASTER_MODELS[0]
+        openrouter = EmptyLengthOpenRouter(gate, bad_models={bad})
+        question = fixture_questions_by_id()[47101]
+        messages = mm.build_forecast_messages(
+            question, research_brief="", p0=None, p0_reason="", as_of="2026-12-28"
+        )
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            with self.assertRaises(mm.EmptyLengthCompletionError) as ctx:
+                mm._complete(
+                    openrouter,
+                    bad,
+                    messages,
+                    gate=gate,
+                    kind="prediction",
+                    question=question,
+                    dry_llm=mm.DryRunLLM(),
+                )
+        self.assertEqual(ctx.exception.finish_reason, "length")
+        self.assertEqual(ctx.exception.model, bad)
+        self.assertEqual(ctx.exception.max_tokens, mm.DEFAULT_MAX_TOKENS)
+        lines = [line for line in buf.getvalue().splitlines() if line.strip()]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("[futureeval-bot] complete model=" + bad, lines[0])
+        self.assertIn("kind=prediction", lines[0])
+        self.assertIn("elapsed_s=", lines[0])
+        self.assertIn("finish_reason=length", lines[0])
+        self.assertIn("error=EmptyLengthCompletionError", lines[0])
+
+    def test_p6_complete_logs_one_line_per_completion_dry_run(self):
+        gate = bg.BudgetGate(limit_remaining_usd=None)
+        openrouter = ad.OpenRouterAdapter(dry_run=True, free_only=True, gate=gate)
+        question = fixture_questions_by_id()[47101]
+        messages = mm.build_forecast_messages(
+            question, research_brief="", p0=None, p0_reason="", as_of="2026-12-28"
+        )
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            result = mm._complete(
+                openrouter,
+                mm.DEFAULT_FORECASTER_MODELS[0],
+                messages,
+                gate=gate,
+                kind="prediction",
+                question=question,
+                dry_llm=mm.DryRunLLM(),
+            )
+        self.assertIsNone(result["finish_reason"])
+        lines = [line for line in buf.getvalue().splitlines() if line.strip()]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("complete model=" + mm.DEFAULT_FORECASTER_MODELS[0], lines[0])
+        self.assertIn("kind=prediction", lines[0])
+        self.assertIn("elapsed_s=", lines[0])
+        self.assertIn("finish_reason=none", lines[0])
+        self.assertIn("error=none", lines[0])
+
+    def test_p6_complete_logs_live_finish_reason_and_error(self):
+        gate = bg.BudgetGate(limit_remaining_usd=None)
+        openrouter = StubLiveOpenRouter(gate, finish_reason="stop")
+        question = fixture_questions_by_id()[47101]
+        messages = mm.build_forecast_messages(
+            question, research_brief="", p0=None, p0_reason="", as_of="2026-12-28"
+        )
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            result = mm._complete(
+                openrouter,
+                mm.DEFAULT_FORECASTER_MODELS[0],
+                messages,
+                gate=gate,
+                kind="prediction",
+                question=question,
+                dry_llm=mm.DryRunLLM(),
+            )
+        self.assertEqual(result["finish_reason"], "stop")
+        lines = [line for line in buf.getvalue().splitlines() if line.strip()]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("finish_reason=stop", lines[0])
+        self.assertIn("error=none", lines[0])
+
+    def test_p6_report_appended_and_flushed_per_question(self):
+        original = mm.process_question
+        seen = []
+
+        def spy(question, **kwargs):
+            if os.path.exists(self.out):
+                with open(self.out, "r", encoding="utf-8") as fh:
+                    seen.append(sum(1 for line in fh if line.strip()))
+            else:
+                seen.append(-1)
+            return original(question, **kwargs)
+
+        mm.process_question = spy
+        try:
+            outcome = run_pipeline_for(["--dry-run", "--out", self.out], env={})
+        finally:
+            mm.process_question = original
+        self.assertEqual(seen, [0, 1, 2, 3, 4, 5])
+        self.assertEqual(len(read_jsonl(self.out)), 6)
+        self.assertEqual(outcome["summary"]["validated_payloads"], 6)
+        self.assertEqual(outcome["summary"]["run_budget_exhausted"], False)
+
+    def test_p7_default_budget_is_25_minutes_and_zero_disables(self):
+        self.assertEqual(mm.DEFAULT_RUN_BUDGET_SECONDS, 1500)
+        args = mm.build_parser().parse_args([])
+        self.assertEqual(args.run_budget_seconds, 1500)
+        outcome = run_pipeline_for(
+            ["--dry-run", "--out", self.out, "--run-budget-seconds", "0"], env={}
+        )
+        self.assertIsNone(outcome["summary"]["run_budget_seconds"])
+        self.assertFalse(outcome["summary"]["run_budget_exhausted"])
+        self.assertEqual(outcome["summary"]["run_budget_skipped_questions"], 0)
+        self.assertEqual(outcome["summary"]["validated_payloads"], 6)
+
+    def test_p7_negative_run_budget_is_rejected(self):
+        for bad in ("-1", "abc"):
+            with self.assertRaises(SystemExit):
+                mm.build_parser().parse_args(["--run-budget-seconds", bad])
+
+    def test_p7_run_budget_stops_starting_new_questions(self):
+        original = mm.process_question
+        clock = _FakeClock()
+
+        def spy(question, **kwargs):
+            record = original(question, **kwargs)
+            clock.now += 1000.0
+            return record
+
+        args = mm.build_parser().parse_args(
+            ["--dry-run", "--out", self.out, "--run-budget-seconds", "2500"]
+        )
+        mm.process_question = spy
+        try:
+            outcome = mm.run_pipeline(args, {}, clock=clock)
+        finally:
+            mm.process_question = original
+        summary = outcome["summary"]
+        self.assertTrue(summary["run_budget_exhausted"])
+        self.assertEqual(summary["run_budget_skipped_questions"], 3)
+        self.assertEqual(summary["validated_payloads"], 3)
+        self.assertEqual(summary["questions_loaded"], 6)
+        self.assertEqual(summary["questions_processed"], 6)
+        self.assertEqual(summary["run_budget_seconds"], 2500.0)
+        records = read_jsonl(self.out)
+        self.assertEqual(len(records), 6)
+        self.assertEqual([r["skip_reason"] for r in records[3:]], ["run_budget_exhausted"] * 3)
+        for rec in records[3:]:
+            self.assertTrue(rec["skipped"])
+            self.assertFalse(rec["submitted"])
+            self.assertEqual(rec["models"], [])
+            self.assertIsNone(rec["base_rate"])
+            self.assertIn("run wall-clock budget exceeded", rec["error"])
+
+    def test_p7_budget_exhausted_cli_exits_zero_normally(self):
+        original = mm.process_question
+        original_monotonic = mm._monotonic
+        clock = _FakeClock()
+
+        def spy(question, **kwargs):
+            record = original(question, **kwargs)
+            clock.now += 10000.0
+            return record
+
+        mm.process_question = spy
+        mm._monotonic = clock
+        try:
+            rc, out, err = run_cli(
+                ["--dry-run", "--out", self.out, "--run-budget-seconds", "500"], env={}
+            )
+        finally:
+            mm.process_question = original
+            mm._monotonic = original_monotonic
+        self.assertEqual(rc, 0, err)
+        self.assertIn("run_budget_exhausted=True", out)
+        self.assertIn("run_budget_skipped=5", out)
+        self.assertIn("run wall-clock budget exhausted", out)
+        records = read_jsonl(self.out)
+        self.assertEqual(len(records), 6)
+        self.assertEqual(summary_skip_count(records), 5)
+
+
+def summary_skip_count(records):
+    return sum(1 for r in records if r.get("skip_reason") == "run_budget_exhausted")
 
 
 class TestWorkflowYamlDraft(unittest.TestCase):
@@ -2965,6 +3319,26 @@ class TestWorkflowYamlDraft(unittest.TestCase):
         self.assertIn("--daily-call-cap", run_step["run"])
         self.assertIn("--state-path logs/submission_state.json", run_step["run"])
         self.assertNotIn("# optional repository variable: METACULUS_TOURNAMENT_SLUG", self.text)
+
+    def test_p6_p7_workflow_unbuffered_and_smoke_max_questions_input(self):
+        data = self._load()
+        if data is None:
+            self.assertIn("PYTHONUNBUFFERED", self.text)
+            self.assertIn("inputs.max_questions", self.text)
+            self.assertIn("--max-questions", self.text)
+            return
+        on_section = self._on_section(data)
+        self.assertIn("max_questions", on_section["workflow_dispatch"]["inputs"])
+        self.assertEqual(on_section["workflow_dispatch"]["inputs"]["max_questions"]["required"], False)
+        steps = data["jobs"]["forecast"]["steps"]
+        run_step = next(
+            s for s in steps if s.get("name") == "Run forecast bot (live pipeline)"
+        )
+        self.assertEqual(str(run_step["env"]["PYTHONUNBUFFERED"]), "1")
+        self.assertIn("inputs.max_questions", run_step["env"]["MAX_QUESTIONS"])
+        self.assertIn("--max-questions", run_step["run"])
+        self.assertIn("${MAX_QUESTIONS:-}", run_step["run"])
+        self.assertIn('"${extra_args[@]}"', run_step["run"])
 
 
 # ===========================================================================

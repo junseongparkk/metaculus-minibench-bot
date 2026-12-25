@@ -634,13 +634,13 @@ class TestMainIntegration(_TempDirCase):
                 self.assertEqual(r["calibration_750"]["cap"], 0.05)
                 expected, _ = c750.calibrate_750(r["guardrail"]["final"], r["p0"], cap=0.05)
                 self.assertAlmostEqual(p, expected, places=12)
-        # fixture 47101: after_platt 0.0650 stays inside the cap bounds after
-        # the P-1 roster change (slot 1 = nvidia/nemotron-3.5-super-vl:free,
-        # 2026-12-24); the dry-run forecasts are model-name hashed, so this
-        # anchor value is the deterministic 0.05-cap result for the new roster.
+        # fixture 47101: after_platt 0.1900 stays inside the cap bounds after
+        # the P-4 roster change (2026-12-25: super-vl / lightning / nano-omni);
+        # the dry-run forecasts are model-name hashed, so this anchor value is
+        # the deterministic 0.05-cap result for the new roster.
         rec = [r for r in records if r["question_id"] == 47101][0]
-        self.assertAlmostEqual(rec["payload"]["probability_yes"], 0.06501369317183237, places=12)
-        self.assertAlmostEqual(rec["calibration_750"]["after_platt"], 0.06501369317183237, places=12)
+        self.assertAlmostEqual(rec["payload"]["probability_yes"], 0.18998907278271268, places=12)
+        self.assertAlmostEqual(rec["calibration_750"]["after_platt"], 0.18998907278271268, places=12)
 
     def test_cap_without_flag_does_not_enable_layer(self):
         base_out = os.path.join(self.tmpdir, "base.jsonl")
